@@ -20,6 +20,15 @@ const (
 	opFrame     = 1
 )
 
+const (
+	// Discord looks up external images on every SET_ACTIVITY and stops
+	// answering if that happens too often, so unchanged activity is only
+	// resent this often (enough to recover art Discord dropped).
+	refreshInterval = time.Minute
+	// Position readings jitter between polls; a bigger jump is a real seek.
+	seekTolerance = 3 * time.Second
+)
+
 type RPC struct {
 	mu          sync.Mutex
 	appID       string
@@ -28,6 +37,11 @@ type RPC struct {
 	nonce       atomic.Int64
 	playerIcons map[string]string
 	smallIcon   string
+
+	// What was last sent, and on which connection. Guarded by mu.
+	lastConn packetConn
+	lastInfo *media.Info // nil = cleared
+	lastSent time.Time
 }
 
 func New(cfg *config.Config) *RPC {
@@ -63,8 +77,10 @@ func (r *RPC) SetActivity(info media.Info) {
 
 	r.mu.Lock()
 	c := r.c
+	unchanged := c != nil && r.lastConn == c && r.lastInfo != nil &&
+		sameActivity(*r.lastInfo, info) && time.Since(r.lastSent) < refreshInterval
 	r.mu.Unlock()
-	if c == nil {
+	if c == nil || unchanged {
 		return
 	}
 	payload := r.buildSetActivity(&info)
@@ -80,14 +96,33 @@ func (r *RPC) SetActivity(info media.Info) {
 			r.c = nil
 		}
 		r.mu.Unlock()
+		return
 	}
+	r.markSent(c, &info)
+}
+
+func (r *RPC) markSent(c packetConn, info *media.Info) {
+	r.mu.Lock()
+	r.lastConn, r.lastInfo, r.lastSent = c, info, time.Now()
+	r.mu.Unlock()
+}
+
+// sameActivity reports whether b would look the same as a on Discord.
+func sameActivity(a, b media.Info) bool {
+	shift := a.StartedAt.Sub(b.StartedAt)
+	if shift < -seekTolerance || shift > seekTolerance {
+		return false
+	}
+	a.StartedAt = b.StartedAt
+	return a == b
 }
 
 func (r *RPC) Clear() {
 	r.mu.Lock()
 	c := r.c
+	alreadyClear := c != nil && r.lastConn == c && r.lastInfo == nil
 	r.mu.Unlock()
-	if c == nil {
+	if c == nil || alreadyClear {
 		return
 	}
 	payload := r.buildClearActivity()
@@ -98,7 +133,9 @@ func (r *RPC) Clear() {
 			r.c = nil
 		}
 		r.mu.Unlock()
+		return
 	}
+	r.markSent(c, nil)
 }
 
 func (r *RPC) connect() packetConn {
@@ -195,7 +232,11 @@ func handshake(c packetConn, appID string) error {
 // never fills. Clears the connection on error so the next send triggers reconnect.
 func drain(c packetConn, mu *sync.Mutex, slot *packetConn) {
 	for {
-		if _, _, err := c.recvPacket(); err != nil {
+		_, data, err := c.recvPacket()
+		if debugMode && err == nil {
+			log.Printf("[debug] reply=%s\n", data)
+		}
+		if err != nil {
 			mu.Lock()
 			if *slot == c {
 				*slot = nil
@@ -221,6 +262,9 @@ type activity struct {
 	Type       int         `json:"type"`             // 2 = Listening to
 	Details    string      `json:"details,omitempty"`
 	State      string      `json:"state,omitempty"`
+	// StatusDisplayType picks the text shown under the username in the member
+	// list: 0 = app name (Discord's default), 1 = State, 2 = Details.
+	StatusDisplayType int `json:"status_display_type,omitempty"`
 	Assets     *imgAssets  `json:"assets,omitempty"`
 	Timestamps *timestamps `json:"timestamps,omitempty"`
 }
@@ -242,6 +286,9 @@ func (r *RPC) buildSetActivity(info *media.Info) []byte {
 		Type:    2, // Listening to
 		Details: info.Title,
 		State:   stateLabel(info),
+	}
+	if act.State != "" {
+		act.StatusDisplayType = 1 // show the artist in the member list
 	}
 
 	if !info.StartedAt.IsZero() {
