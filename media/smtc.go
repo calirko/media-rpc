@@ -35,6 +35,15 @@ try {
         $tl = $s.GetTimelineProperties()
         $pos = $tl.Position.TotalSeconds
         $dur = ($tl.EndTime - $tl.StartTime).TotalSeconds
+        # Position is a snapshot from LastUpdatedTime, not live. Some apps (e.g. TIDAL)
+        # only report it on track start/seek, so add the time played since then.
+        # LastUpdatedTime is year 1601 when the app never set it.
+        if ($pb -eq 'Playing' -and $tl.LastUpdatedTime.Year -gt 2000) {
+            $rate = $s.GetPlaybackInfo().PlaybackRate
+            if (-not $rate) { $rate = 1 }
+            $pos += [Math]::Max(0, ([DateTimeOffset]::UtcNow - $tl.LastUpdatedTime).TotalSeconds) * $rate
+            if ($dur -gt 0 -and $pos -gt $dur) { $pos = $dur }
+        }
         Write-Output "$($s.SourceAppUserModelId)|$($p.Title)|$($p.Artist)|$($p.AlbumTitle)|$pb|$pos|$dur"
     }
 } catch {}
